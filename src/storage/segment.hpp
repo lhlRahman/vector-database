@@ -140,7 +140,9 @@ private:
     void appendWalUpdate(const Vector& vector, const std::string& key, const std::string& metadata, uint64_t sequence);
     void appendWalDelete(const std::string& key, uint64_t sequence);
     void appendSealedTombstone(const std::string& key, uint64_t sequence);
-    std::vector<WalEntry> readWal() const;
+    // Sets `valid_bytes` to the length of the intact prefix of the WAL.
+    std::vector<WalEntry> readWal(uint64_t& valid_bytes) const;
+    void discardWalTail(uint64_t valid_bytes) const;
     void replayWal();
 
     void writeVectorsFile() const;
