@@ -52,6 +52,13 @@ void SegmentedVectorStore::initialize() {
         if (!mutable_id.empty()) {
             mutable_segment_ = loadSegment(mutable_id, VectorSegment::State::Mutable);
         }
+
+        // A crash after a segment was sealed but before the manifest was updated
+        // leaves a sealed segment listed as the mutable one. Finish the job, or
+        // every insert would be refused.
+        if (mutable_segment_ && !mutable_segment_->isMutable()) {
+            sealed_segments_.push_back(std::move(mutable_segment_));  // now null
+        }
     }
 
     if (!mutable_segment_) {
@@ -389,7 +396,10 @@ VectorSegment::Config SegmentedVectorStore::segmentConfig() const {
 }
 
 std::shared_ptr<VectorSegment> SegmentedVectorStore::createSegment(VectorSegment::State state) {
+    // A crash can leave a directory the manifest does not mention. Skip past it:
+    // reusing it would replay its old records as if they were ours.
     auto id = makeSegmentId(next_segment_id_++);
+    while (std::filesystem::exists(segmentDir(id))) id = makeSegmentId(next_segment_id_++);
     auto segment = std::make_shared<VectorSegment>(id, segmentDir(id), segmentConfig(), state);
     segment->initializeNew();
     return segment;

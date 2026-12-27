@@ -77,6 +77,15 @@ void write_string(std::ostream& os, const std::string& value) {
     if (!os.good()) throw std::runtime_error("failed to write string");
 }
 
+// Bytes between the read position and the end of the file.
+uint64_t bytes_left(std::istream& is) {
+    const auto position = is.tellg();
+    is.seekg(0, std::ios::end);
+    const auto end = is.tellg();
+    is.seekg(position);
+    return is.good() && end > position ? static_cast<uint64_t>(end - position) : 0;
+}
+
 bool read_string(std::istream& is, std::string& value) {
     uint32_t size = 0;
     if (!read_pod(is, size)) return false;
@@ -499,22 +508,24 @@ void VectorSegment::appendSealedTombstone(const std::string& key, uint64_t seque
     }
 }
 
-std::vector<VectorSegment::WalEntry> VectorSegment::readWal() const {
+std::vector<VectorSegment::WalEntry> VectorSegment::readWal(uint64_t& valid_bytes) const {
     std::vector<WalEntry> entries;
+    valid_bytes = 0;
     std::ifstream is(walPath(), std::ios::binary);
     if (!is.is_open()) return entries;
+    uint64_t remaining = bytes_left(is);
 
     while (true) {
         WalRecordHeader header{};
         if (!read_pod(is, header)) break;
-        if (header.magic != kWalMagic || header.version != kFormatVersion ||
-            header.dimensions != config_.dimensions) {
-            break;
-        }
+        remaining -= sizeof(header);
+        if (header.magic != kWalMagic) break;
 
         size_t payload_size = static_cast<size_t>(header.key_bytes) +
                               static_cast<size_t>(header.metadata_bytes) +
                               static_cast<size_t>(header.vector_bytes);
+        if (payload_size > remaining) break;  // torn, or a corrupt length: do not allocate it
+        remaining -= payload_size;
         std::vector<uint8_t> payload(payload_size);
         if (payload_size > 0) {
             is.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload_size));
@@ -522,13 +533,17 @@ std::vector<VectorSegment::WalEntry> VectorSegment::readWal() const {
         }
         if (wal_record_crc(header, payload.data(), payload.size()) != header.crc32) break;
 
+        // The checksum matched, so this record is exactly what was written. If we
+        // cannot interpret it, a different build wrote it: refuse to open rather
+        // than mistake it for a torn write and discard it.
         WalEntry entry;
         entry.op = static_cast<WalEntry::Op>(header.op);
         entry.sequence = header.sequence;
-        if (entry.op != WalEntry::Op::Insert &&
-            entry.op != WalEntry::Op::Delete &&
-            entry.op != WalEntry::Op::Update) {
-            break;
+        const bool has_vector = entry.op == WalEntry::Op::Insert || entry.op == WalEntry::Op::Update;
+        if (header.version != kFormatVersion || header.dimensions != config_.dimensions ||
+            (!has_vector && entry.op != WalEntry::Op::Delete) ||
+            (has_vector && header.vector_bytes != config_.dimensions * sizeof(float))) {
+            throw std::runtime_error("unsupported WAL record: " + walPath().string());
         }
 
         size_t offset = 0;
@@ -537,20 +552,51 @@ std::vector<VectorSegment::WalEntry> VectorSegment::readWal() const {
         entry.metadata.assign(reinterpret_cast<const char*>(payload.data() + offset), header.metadata_bytes);
         offset += header.metadata_bytes;
 
-        if (entry.op == WalEntry::Op::Insert || entry.op == WalEntry::Op::Update) {
-            if (header.vector_bytes != config_.dimensions * sizeof(float)) break;
+        if (has_vector) {
             entry.values.resize(config_.dimensions);
             std::memcpy(entry.values.data(), payload.data() + offset, header.vector_bytes);
         }
 
         entries.push_back(std::move(entry));
+        valid_bytes += sizeof(header) + payload_size;
     }
 
     return entries;
 }
 
+void VectorSegment::discardWalTail(uint64_t valid_bytes) const {
+    std::ifstream is(walPath(), std::ios::binary);
+    if (!is.is_open()) return;
+    is.seekg(static_cast<std::streamoff>(valid_bytes));
+    std::string tail(static_cast<size_t>(bytes_left(is)), '\0');
+    if (tail.empty()) return;
+
+    // Keep the bytes: intact records can follow a damaged one. Nothing is cut
+    // unless all of it was read and saved, so a disk error cannot lose data here.
+    is.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+    if (!is.good()) throw std::runtime_error("cannot read WAL: " + walPath().string());
+    const auto discarded_path = directory_ / "wal.discarded";
+    {
+        std::ofstream os(discarded_path, std::ios::binary | std::ios::app);
+        os.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        os.flush();
+        if (!os.good()) throw std::runtime_error("cannot save discarded WAL tail: " + discarded_path.string());
+    }
+    fsync_file(discarded_path);
+    fsync_dir(directory_);
+
+    std::filesystem::resize_file(walPath(), valid_bytes);
+    fsync_file(walPath());
+}
+
 void VectorSegment::replayWal() {
-    for (const auto& entry : readWal()) {
+    uint64_t valid_bytes = 0;
+    const auto entries = readWal(valid_bytes);
+    // Appends go to the end of the file and replay stops at the first bad record,
+    // so a bad tail left in place would hide every write made from now on.
+    discardWalTail(valid_bytes);
+
+    for (const auto& entry : entries) {
         if (entry.op == WalEntry::Op::Insert) {
             Vector vector(entry.values);
             applyInsert(vector, entry.key, entry.metadata, entry.sequence);
@@ -648,17 +694,31 @@ void VectorSegment::readTombstonesFile() {
 
     uint32_t magic = 0;
     uint32_t version = 0;
-    if (!read_pod(is, magic) || !read_pod(is, version)) return;
-    if (magic != kTombstoneMagic || version != kFormatVersion) return;
+    bool torn = !read_pod(is, magic) || !read_pod(is, version);
+    if (!torn && (magic != kTombstoneMagic || version != kFormatVersion)) {
+        throw std::runtime_error("invalid tombstones file: " + tombstonesPath().string());
+    }
 
-    while (true) {
+    while (!torn && is.peek() != std::char_traits<char>::eof()) {
         uint64_t sequence = 0;
         std::string key;
-        if (!read_pod(is, sequence)) break;
-        if (!read_string(is, key)) break;
-        applyDelete(key, sequence);
+        if (!read_pod(is, sequence) || !read_string(is, key)) {
+            torn = true;
+            break;
+        }
         max_sequence_ = std::max(max_sequence_, sequence);
+
+        // The file also lists versions that were replaced before the segment was
+        // sealed. Those must not delete the newer record that replaced them.
+        auto it = key_to_slot_.find(key);
+        if (it != key_to_slot_.end() && sequence > records_[it->second].sequence) {
+            applyDelete(key, sequence);
+        }
     }
+
+    // As with the WAL, deletes appended after a torn entry would never be read.
+    // Rewriting keeps every delete applied above.
+    if (torn) writeTombstonesFile();
 }
 
 void VectorSegment::writeHNSWSnapshot() const {

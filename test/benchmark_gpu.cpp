@@ -15,6 +15,7 @@
 #include "../src/core/vector_database.hpp"
 #include "../src/core/vector.hpp"
 #include "../src/algorithms/hnsw_index.hpp"
+#include "../src/core/vector_accessor.hpp"
 #include "../src/optimizations/gpu_operations.hpp"
 
 using namespace std::chrono;
@@ -121,9 +122,12 @@ int main(int argc, char* argv[]) {
     // Build HNSW index
     std::cout << "Building HNSW index..." << std::endl;
     auto hnsw_start = high_resolution_clock::now();
-    HNSWIndex hnsw(dimensions, 16, 200);  // M=16, ef_construction=200
+    VectorAccessor accessor = [&](uint64_t slot) -> const float* {
+        return flat_vectors.data() + slot * dimensions;
+    };
+    HNSWIndex hnsw(dimensions, 16, 200, 50, nullptr, accessor);  // M=16, ef_construction=200
     for (size_t i = 0; i < num_vectors; i++) {
-        hnsw.insert(db_vectors[i], "vec_" + std::to_string(i));
+        hnsw.insert(static_cast<uint64_t>(i), "vec_" + std::to_string(i));
     }
     auto hnsw_end = high_resolution_clock::now();
     double hnsw_build_ms = duration<double, std::milli>(hnsw_end - hnsw_start).count();

@@ -4,9 +4,12 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -1040,6 +1043,330 @@ void test_segmented_store_insert_search_recover() {
 }
 
 // =====================================================================
+//  SEGMENTED RECOVERY AFTER A CRASH
+//
+//  Destroying a SegmentedVectorStore without calling shutdown() leaves its
+//  files exactly as the last acknowledged write did, which is what a process
+//  crash leaves behind.
+// =====================================================================
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& name)
+        : path(std::filesystem::temp_directory_path() /
+               (name + "_" + std::to_string(::getpid()))) {
+        std::filesystem::remove_all(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+static Vector vec2(float x, float y) { return Vector(std::vector<float>{x, y}); }
+
+static std::unique_ptr<SegmentedVectorStore> open_store(const std::filesystem::path& root,
+                                                        size_t max_mutable_records = 1000) {
+    SegmentedVectorStore::Config cfg;
+    cfg.dimensions = 2;
+    cfg.max_mutable_segment_records = max_mutable_records;
+    // Never compact on tombstones: compaction rewrites sealed segments, which
+    // hides bugs in the code that loads them.
+    cfg.max_tombstone_ratio = 2.0;
+    auto store = std::make_unique<SegmentedVectorStore>(root, cfg);
+    store->initialize();
+    return store;
+}
+
+static std::filesystem::path segment_file(const std::filesystem::path& root, const std::string& name) {
+    return root / "segments" / "seg_00000001" / name;
+}
+
+static std::string read_bytes(const std::filesystem::path& path) {
+    std::ifstream is(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(is), {});
+}
+
+static void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::ofstream os(path, std::ios::binary | std::ios::trunc);
+    os.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+void test_recovery_update_before_seal() {
+    TempDir dir("vdb_update_before_seal");
+    {
+        auto s = open_store(dir.path, /*max_mutable_records=*/3);
+        ASSERT_TRUE(s->insert(vec2(1, 0), "a", "old"));
+        ASSERT_TRUE(s->update(vec2(0, 1), "a", "new"));
+        ASSERT_TRUE(s->insert(vec2(5, 5), "b"));  // third record: seals the segment
+        ASSERT_EQ(s->getStatistics().sealed_segments, 1u);
+        ASSERT_EQ(s->vectorCount(), 2u);
+    }
+    // Reopen twice: shutdown() rewrites the sealed segment's tombstone file.
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        auto s = open_store(dir.path);
+        ASSERT_EQ(s->vectorCount(), 2u);
+        auto a = s->get("a");
+        ASSERT_TRUE(a.has_value());
+        ASSERT_NEAR((*a)[1], 1.0f, 1e-6f);
+        ASSERT_EQ(s->getMetadata("a"), std::string{"new"});
+        auto hits = s->search(vec2(0, 1), 2);
+        ASSERT_EQ(hits.size(), 2u);
+        ASSERT_EQ(hits[0].first, std::string{"a"});
+        s->shutdown();
+    }
+}
+
+void test_recovery_reinsert_before_seal() {
+    TempDir dir("vdb_reinsert_before_seal");
+    {
+        auto s = open_store(dir.path);
+        ASSERT_TRUE(s->insert(vec2(1, 0), "a", "first"));
+        ASSERT_TRUE(s->remove("a"));
+        ASSERT_TRUE(s->insert(vec2(0, 1), "a", "second"));
+        s->sealMutableSegment();
+    }
+    auto s = open_store(dir.path);
+    ASSERT_EQ(s->vectorCount(), 1u);
+    ASSERT_TRUE(s->get("a").has_value());
+    ASSERT_EQ(s->getMetadata("a"), std::string{"second"});
+}
+
+// The other half of the contract: real deletes must still be applied on load.
+void test_recovery_deletes_stay_deleted() {
+    TempDir dir("vdb_deletes_stay_deleted");
+    {
+        auto s = open_store(dir.path);
+        ASSERT_TRUE(s->insert(vec2(1, 0), "deleted_before_seal"));
+        ASSERT_TRUE(s->remove("deleted_before_seal"));
+        ASSERT_TRUE(s->insert(vec2(2, 0), "deleted_after_seal"));
+        ASSERT_TRUE(s->insert(vec2(3, 0), "updated_then_deleted"));
+        ASSERT_TRUE(s->update(vec2(4, 0), "updated_then_deleted"));
+        ASSERT_TRUE(s->insert(vec2(5, 0), "live"));
+        s->sealMutableSegment();
+        ASSERT_TRUE(s->remove("deleted_after_seal"));
+        ASSERT_TRUE(s->remove("updated_then_deleted"));
+    }
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        auto s = open_store(dir.path);
+        ASSERT_EQ(s->vectorCount(), 1u);
+        ASSERT_TRUE(s->get("live").has_value());
+        s->shutdown();
+    }
+}
+
+// Shared by the damaged-WAL tests. The last record was never acknowledged as
+// intact, so it is dropped; everything written after the reopen must survive.
+static void check_writes_after_damaged_wal(const std::filesystem::path& root) {
+    {
+        auto s = open_store(root);
+        ASSERT_TRUE(s->get("kept").has_value());
+        ASSERT_FALSE(s->get("damaged").has_value());
+        ASSERT_TRUE(s->insert(vec2(3, 3), "after"));
+        ASSERT_TRUE(s->remove("kept"));
+    }
+    auto s = open_store(root);
+    ASSERT_TRUE(s->get("after").has_value());
+    ASSERT_FALSE(s->get("kept").has_value());
+    ASSERT_EQ(s->vectorCount(), 1u);
+}
+
+// Writes two records and returns the offset where the second one starts.
+static size_t make_two_record_wal(const std::filesystem::path& root) {
+    auto s = open_store(root);
+    ASSERT_TRUE(s->insert(vec2(1, 0), "kept", "m"));
+    const size_t second_record = std::filesystem::file_size(segment_file(root, "wal.log"));
+    ASSERT_TRUE(s->insert(vec2(0, 1), "damaged", "m"));
+    return second_record;
+}
+
+void test_recovery_writes_after_torn_wal() {
+    TempDir base("vdb_torn_wal_base");
+    const size_t second_record = make_two_record_wal(base.path);
+    const size_t full = std::filesystem::file_size(segment_file(base.path, "wal.log"));
+
+    // A crash can stop the append at any byte.
+    for (size_t cut = second_record; cut < full; ++cut) {
+        TempDir run("vdb_torn_wal_run");
+        std::filesystem::copy(base.path, run.path, std::filesystem::copy_options::recursive);
+        std::filesystem::resize_file(segment_file(run.path, "wal.log"), cut);
+        check_writes_after_damaged_wal(run.path);
+    }
+}
+
+void test_recovery_writes_after_corrupt_wal_record() {
+    TempDir base("vdb_corrupt_wal_base");
+    const size_t second_record = make_two_record_wal(base.path);
+    const std::string intact = read_bytes(segment_file(base.path, "wal.log"));
+
+    for (size_t i = second_record; i < intact.size(); ++i) {
+        // Bytes 36-39 are struct padding, which the CRC does not cover.
+        if (i - second_record >= 36 && i - second_record < 40) continue;
+        TempDir run("vdb_corrupt_wal_run");
+        std::filesystem::copy(base.path, run.path, std::filesystem::copy_options::recursive);
+        std::string damaged = intact;
+        damaged[i] = static_cast<char>(damaged[i] ^ 0x80);  // makes lengths huge
+        write_bytes(segment_file(run.path, "wal.log"), damaged);
+        check_writes_after_damaged_wal(run.path);
+    }
+}
+
+// Intact records can sit behind a damaged one, so recovery must set aside what
+// it cuts off instead of destroying it.
+void test_recovery_keeps_discarded_wal_bytes() {
+    TempDir dir("vdb_discarded_wal");
+    const size_t second_record = make_two_record_wal(dir.path);
+    std::string wal = read_bytes(segment_file(dir.path, "wal.log"));
+    wal[0] = static_cast<char>(wal[0] ^ 0x80);  // damage the first record, not the second
+    write_bytes(segment_file(dir.path, "wal.log"), wal);
+    {
+        auto s = open_store(dir.path);
+        ASSERT_EQ(s->vectorCount(), 0u);
+        ASSERT_TRUE(s->insert(vec2(3, 3), "after"));
+    }
+    ASSERT_TRUE(read_bytes(segment_file(dir.path, "wal.discarded")) == wal);
+
+    // A second damaged tail is added to the first, not written over it.
+    const std::string after = read_bytes(segment_file(dir.path, "wal.log"));
+    write_bytes(segment_file(dir.path, "wal.log"), after + wal.substr(second_record, 10));
+    ASSERT_EQ(open_store(dir.path)->vectorCount(), 1u);
+    ASSERT_TRUE(read_bytes(segment_file(dir.path, "wal.discarded")) ==
+                wal + wal.substr(second_record, 10));
+}
+
+void test_recovery_leaves_intact_wal_alone() {
+    TempDir dir("vdb_intact_wal");
+    (void)make_two_record_wal(dir.path);
+    const std::string before = read_bytes(segment_file(dir.path, "wal.log"));
+    ASSERT_EQ(open_store(dir.path)->vectorCount(), 2u);
+    ASSERT_TRUE(read_bytes(segment_file(dir.path, "wal.log")) == before);
+}
+
+// A record with a valid CRC but a version we do not know was written by a newer
+// build. It is not a torn write, so recovery must refuse to open the store
+// rather than discard it.
+void test_recovery_refuses_newer_wal_version() {
+    TempDir dir("vdb_newer_wal");
+    const size_t second_record = make_two_record_wal(dir.path);
+    std::string wal = read_bytes(segment_file(dir.path, "wal.log"));
+
+    const uint16_t newer_version = 2;
+    std::memcpy(wal.data() + second_record + 4, &newer_version, sizeof(newer_version));
+    uint32_t crc = 0xFFFFFFFFu;
+    auto crc_bytes = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            crc ^= static_cast<uint8_t>(wal[i]);
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    };
+    crc_bytes(second_record, second_record + 32);  // header fields before crc32
+    crc_bytes(second_record + 40, wal.size());     // payload
+    crc = ~crc;
+    std::memcpy(wal.data() + second_record + 32, &crc, sizeof(crc));
+    write_bytes(segment_file(dir.path, "wal.log"), wal);
+
+    ASSERT_THROWS(open_store(dir.path), std::runtime_error);
+    ASSERT_TRUE(read_bytes(segment_file(dir.path, "wal.log")) == wal);
+}
+
+void test_recovery_deletes_after_torn_tombstone() {
+    TempDir base("vdb_torn_tombstone_base");
+    const auto tombstones = segment_file(base.path, "tombstones.bin");
+    size_t second_record = 0;
+    {
+        auto s = open_store(base.path);
+        for (const char* key : {"first", "torn", "after", "live"}) {
+            ASSERT_TRUE(s->insert(vec2(1, 1), key));
+        }
+        s->sealMutableSegment();
+        ASSERT_TRUE(s->remove("first"));
+        second_record = std::filesystem::file_size(tombstones);
+        ASSERT_TRUE(s->remove("torn"));
+    }
+    const size_t full = std::filesystem::file_size(tombstones);
+
+    for (size_t cut = second_record; cut < full; ++cut) {
+        TempDir run("vdb_torn_tombstone_run");
+        std::filesystem::copy(base.path, run.path, std::filesystem::copy_options::recursive);
+        std::filesystem::resize_file(segment_file(run.path, "tombstones.bin"), cut);
+        {
+            auto s = open_store(run.path);
+            ASSERT_FALSE(s->get("first").has_value());
+            ASSERT_TRUE(s->get("torn").has_value());  // its delete never finished
+            ASSERT_TRUE(s->remove("after"));
+        }
+        auto s = open_store(run.path);
+        ASSERT_FALSE(s->get("first").has_value());
+        ASSERT_FALSE(s->get("after").has_value());
+        ASSERT_EQ(s->vectorCount(), 2u);
+    }
+}
+
+// Sealing marks the segment sealed before the manifest stops calling it mutable.
+void test_recovery_crash_while_sealing() {
+    for (bool replacement_created : {false, true}) {
+        TempDir dir("vdb_crash_while_sealing");
+        const auto manifest = dir.path / "manifest.txt";
+        std::string manifest_before_seal;
+        {
+            auto s = open_store(dir.path);
+            ASSERT_TRUE(s->insert(vec2(1, 0), "a", "old"));
+            ASSERT_TRUE(s->insert(vec2(2, 0), "b"));
+            manifest_before_seal = read_bytes(manifest);
+            s->sealMutableSegment();
+        }
+        write_bytes(manifest, manifest_before_seal);
+        if (!replacement_created) {
+            std::filesystem::remove_all(dir.path / "segments" / "seg_00000002");
+        }
+        {
+            auto s = open_store(dir.path);
+            ASSERT_EQ(s->vectorCount(), 2u);
+            ASSERT_TRUE(s->insert(vec2(3, 0), "c"));
+            ASSERT_TRUE(s->update(vec2(0, 1), "a", "new"));
+            ASSERT_EQ(s->insertBatch({"d"}, {vec2(4, 0)}, {}), 1u);
+            ASSERT_TRUE(s->remove("b"));
+        }
+        auto s = open_store(dir.path);
+        ASSERT_EQ(s->vectorCount(), 3u);
+        ASSERT_EQ(s->getMetadata("a"), std::string{"new"});
+        ASSERT_TRUE(s->get("c").has_value());
+        ASSERT_TRUE(s->get("d").has_value());
+        ASSERT_FALSE(s->get("b").has_value());
+    }
+}
+
+// setMetric() copies every record into a new segment before the manifest
+// names it. A crash in between leaves a directory full of records that belong to
+// no one, and its id is the next one to be handed out.
+void test_recovery_ignores_abandoned_segment() {
+    TempDir dir("vdb_abandoned_segment");
+    const auto manifest = dir.path / "manifest.txt";
+    std::string manifest_before;
+    {
+        auto s = open_store(dir.path);
+        ASSERT_TRUE(s->insert(vec2(1, 0), "a", "old"));
+        ASSERT_TRUE(s->insert(vec2(2, 0), "b", "old"));
+        manifest_before = read_bytes(manifest);
+        s->setMetric(std::make_shared<EuclideanDistance>());
+    }
+    write_bytes(manifest, manifest_before);
+    {
+        auto s = open_store(dir.path);
+        ASSERT_EQ(s->vectorCount(), 2u);
+        ASSERT_TRUE(s->remove("a"));
+        s->sealMutableSegment();  // the next segment would reuse the abandoned id
+        ASSERT_TRUE(s->insert(vec2(9, 9), "a", "new"));
+    }
+    auto s = open_store(dir.path);
+    ASSERT_EQ(s->vectorCount(), 2u);
+    ASSERT_TRUE(s->get("a").has_value());
+    ASSERT_EQ(s->getMetadata("a"), std::string{"new"});
+}
+
+// =====================================================================
 //  SCALAR QUANTIZER
 // =====================================================================
 
@@ -1287,6 +1614,19 @@ int main() {
 
     std::cout << "\n[Segmented Vector Store]\n";
     run_test("insert/search/recover",   test_segmented_store_insert_search_recover);
+
+    std::cout << "\n[Segmented Recovery]\n";
+    run_test("update before seal",               test_recovery_update_before_seal);
+    run_test("re-insert before seal",            test_recovery_reinsert_before_seal);
+    run_test("deletes stay deleted",             test_recovery_deletes_stay_deleted);
+    run_test("writes after torn WAL",            test_recovery_writes_after_torn_wal);
+    run_test("writes after corrupt WAL record",  test_recovery_writes_after_corrupt_wal_record);
+    run_test("discarded WAL bytes are kept",     test_recovery_keeps_discarded_wal_bytes);
+    run_test("intact WAL left alone",            test_recovery_leaves_intact_wal_alone);
+    run_test("refuses newer WAL version",        test_recovery_refuses_newer_wal_version);
+    run_test("deletes after torn tombstone",     test_recovery_deletes_after_torn_tombstone);
+    run_test("crash while sealing",              test_recovery_crash_while_sealing);
+    run_test("abandoned segment ignored",        test_recovery_ignores_abandoned_segment);
 
     std::cout << "\n[Scalar Quantizer]\n";
     run_test("train and quantize",      test_scalar_quantizer_train_and_quantize);
